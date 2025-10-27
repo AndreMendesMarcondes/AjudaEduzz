@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""
+download_edu_videos.py
+
+Automatiza:
+- Abre uma página da Ajuda Eduzz
+- Detecta iframe de YouTube OU SafeVideo
+- Para YouTube: baixa com yt-dlp em ./videos
+- Para SafeVideo: carrega o player em um navegador controlado, solicita login quando necessário,
+  extrai a URL do stream (.m3u8) via fetch (no contexto do player) e baixa com yt-dlp em ./video-safe-video
+
+Uso:
+python download_edu_videos.py "URL_DA_PAGINA" [--profile "CAMINHO_PARA_PERFIL_CHROME"]
+
+Exemplos:
+python download_edu_videos.py "https://ajuda.eduzz.com/..." 
+python download_edu_videos.py "https://ajuda.eduzz.com/..." --profile "C:\\Users\\andre\\AppData\\Local\\Google\\Chrome\\User Data\\Default"
+"""
+
+import os
+import sys
+import time
+import json
+import argparse
+import requests
+from bs4 import BeautifulSoup
+import yt_dlp
+
+# Selenium imports
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service as ChromeService
+from selenium.webdriver.common.by import By
+from webdriver_manager.chrome import ChromeDriverManager
+from selenium.webdriver.chrome.options import Options
+from selenium.common.exceptions import JavascriptException, WebDriverException, TimeoutException
+
+# --- Configurações de pastas ---
+VIDEOS_DIR = "videos"
+SAFEVIDEO_DIR = "video-safe-video"
+os.makedirs(VIDEOS_DIR, exist_ok=True)
+os.makedirs(SAFEVIDEO_DIR, exist_ok=True)
+
+# --- Funções utilitárias ---
+def download_with_ytdlp(url, outdir):
+    ydl_opts = {
+        "outtmpl": os.path.join(outdir, "%(title)s.%(ext)s"),
+        "format": "bestvideo+bestaudio/best",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": False,
+        "no_warnings": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+
+def find_iframes_html(page_url):
+    """Busca iframes diretamente no HTML da página (rápido, sem browser)."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    r = requests.get(page_url, headers=headers)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    iframes = soup.find_all("iframe")
+    return [ifr.get("src") for ifr in iframes if ifr.get("src")]
+
+def start_selenium(profile_dir=None, headless=False):
+    chrome_options = Options()
+    if profile_dir:
+        chrome_options.add_argument(f"--user-data-dir={profile_dir}")
+    # Abrir em modo visível por padrão (login humano pode ser necessário)
+    if headless:
+        chrome_options.add_argument("--headless=new")
+        chrome_options.add_argument("--disable-gpu")
+    chrome_options.add_argument("--no-sandbox")
+    chrome_options.add_argument("--disable-dev-shm-usage")
+    # inicializa webdriver
+    service = ChromeService(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=chrome_options)
+    driver.set_page_load_timeout(60)
+    return driver
+
+def extract_safevideo_stream(driver, player_url, video_id, wait_for_login=True, interactive_timeout=300):
+    """
+    Carrega player_url no Selenium e roda fetch("/api/v1/videos/<id>/sources")
+    no contexto do player origin para obter o JSON com o .m3u8.
+    Se o conteúdo estiver protegido, permite esperar que o usuário faça login.
+    Retorna stream_url (m3u8 ou outro) ou None em erro.
+    """
+    # abre o player direto (isso garante o referer/origin corretos)
+    print("[selenium] Abrindo player:", player_url)
+    driver.get(player_url)
+    time.sleep(2)
+
+    # Tenta chamar a API diretamente via fetch dentro do contexto do player
+    api_path = f"/api/v1/videos/{video_id}/sources"
+    fetch_js = f"""
+    const api = "{api_path}";
+    return fetch(api, {{
+      method: 'GET',
+      credentials: 'include',
+      headers: {{
+        'Accept': 'application/json, text/plain, */*'
+      }}
+    }}).then(r => r.text()).then(t => {{ return {{status: 200, text: t}} }}).catch(e => {{ return {{status: 0, text: String(e)}} }});
+    """
+
+    try:
+        print("[selenium] Tentando obter JSON da API (primeira tentativa)...")
+        result = driver.execute_script("return " + fetch_js)
+    except JavascriptException as ex:
+        print("[selenium] Erro ao executar fetch inicialmente:", ex)
+        result = {"status": 0, "text": str(ex)}
+
+    # Se falhou ou retornou HTML (indicando proteção), dá opção de login manual
+    if result is None or (not result.get("text")) or result.get("text", "").strip().startswith("<"):
+        print("[selenium] Resposta inicial não é JSON válido (pode exigir autenticação).")
+        if wait_for_login:
+            print(">>> Por favor, faça login/garanta acesso ao conteúdo na janela do navegador aberta.")
+            print(f">>> Você tem até {interactive_timeout} segundos para logar. Depois pressione Enter aqui para continuar.")
+            try:
+                # dar tempo para o usuário logar; podemos também só aguardar Enter
+                input("Pressione Enter depois de logar (ou aguarde e feche a janela)...")
+            except KeyboardInterrupt:
+                pass
+            # re-tentar
+            try:
+                print("[selenium] Re-tentando fetch após login...")
+                result = driver.execute_script("return " + fetch_js)
+            except JavascriptException as ex:
+                print("[selenium] Erro no fetch após login:", ex)
+                result = {"status": 0, "text": str(ex)}
+
+    text = result.get("text", "")
+    # tenta parsear JSON se possível
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+
+    if parsed and "sources" in parsed and parsed["sources"]:
+        # preferir fonte HLS (.m3u8) se presente
+        for src in parsed["sources"]:
+            f = src.get("file") or src.get("url")
+            if not f:
+                continue
+            if ".m3u8" in f:
+                return f
+        # fallback para primeira fonte
+        first = parsed["sources"][0].get("file") or parsed["sources"][0].get("url")
+        return first
+
+    # se não pegou JSON, tentar extrair m3u8 via var global do player (fallback)
+    print("[selenium] Tentando opções fallback dentro do player (procurando variáveis JS)...")
+    fallback_js = """
+    try {
+      // tenta acessar variáveis comuns de players
+      const possible = [];
+      for (let k in window) {
+        try {
+          const v = window[k];
+          if (v && typeof v === 'object') {
+            if (v.sources) possible.push(JSON.stringify(v.sources));
+            if (v.config) possible.push(JSON.stringify(v.config));
+          }
+        } catch(e){}
+      }
+      return possible.slice(0,20);
+    } catch(e){ return [] }
+    """
+    try:
+        poss = driver.execute_script(fallback_js)
+        if poss:
+            for p in poss:
+                try:
+                    obj = json.loads(p)
+                    # procurar strings .m3u8
+                    txt = json.dumps(obj)
+                    if ".m3u8" in txt:
+                        # extrai a primeira URL
+                        import re
+                        m = re.search(r"https?:\\\\?/\\\\?/[^\"'\\s]+\\.m3u8", txt)
+                        if m:
+                            url = m.group(0).replace("\\\\/", "/")
+                            return url
+                except Exception:
+                    continue
+    except Exception as e:
+        print("[selenium] fallback error:", e)
+
+    return None
+
+# --- Fluxo principal ---
+def main():
+    parser = argparse.ArgumentParser(description="Baixa vídeos YouTube e SafeVideo da Ajuda Eduzz")
+    parser.add_argument("page_url", help="URL da página da Ajuda Eduzz que contém o vídeo")
+    parser.add_argument("--profile", help="(opcional) caminho para o user-data-dir do Chrome para usar sessão já logada")
+    parser.add_argument("--headless", action="store_true", help="Rodar chrome em headless (não aconselhado se precisar logar manualmente)")
+    args = parser.parse_args()
+
+    page_url = args.page_url
+    profile = args.profile
+    headless = args.headless
+
+    # 1) tenta encontrar iframes lendo o HTML (rápido)
+    try:
+        iframe_srcs = find_iframes_html(page_url)
+    except Exception as e:
+        print("Erro ao buscar iframes via requests:", e)
+        iframe_srcs = []
+
+    # 2) detecta YouTube
+    yt_iframe = None
+    sv_iframe = None
+    for src in iframe_srcs:
+        if "youtube" in src or "youtu.be" in src:
+            yt_iframe = src
+            break
+        if "safevideo" in src:
+            sv_iframe = src
+
+    # Se não achou via requests, vamos abrir com Selenium e procurar com DOM real (às vezes carregado dinamicamente)
+    if not yt_iframe and not sv_iframe:
+        print("[info] Iframes não encontrados via HTML estático; abrindo Selenium para buscar DOM dinâmico...")
+        driver = start_selenium(profile_dir=profile, headless=headless)
+        try:
+            driver.get(page_url)
+            time.sleep(2)
+            # busca iframes no DOM
+            frames = driver.find_elements(By.TAG_NAME, "iframe")
+            for f in frames:
+                try:
+                    s = f.get_attribute("src")
+                    if not s:
+                        continue
+                    if "youtube" in s or "youtu.be" in s:
+                        yt_iframe = s
+                        break
+                    if "safevideo" in s:
+                        sv_iframe = s
+                except Exception:
+                    continue
+        finally:
+            # não fechamos o driver aqui se precisar usá-lo depois; apenas manter referência
+            pass
+    else:
+        driver = None
+
+    # Caso YouTube
+    if yt_iframe:
+        print("[detectado] YouTube iframe:", yt_iframe)
+        # extrair id e formar url curta se necessário
+        video_url = yt_iframe
+        if "embed/" in yt_iframe:
+            vid = yt_iframe.split("embed/")[-1].split("?")[0]
+            video_url = f"https://www.youtube.com/watch?v={vid}"
+        elif "youtu.be/" in yt_iframe and "youtube" not in yt_iframe:
+            # já ok
+            pass
+        print("[download] Iniciando download YouTube para pasta:", VIDEOS_DIR)
+        download_with_ytdlp(video_url, VIDEOS_DIR)
+        print("[ok] YouTube baixado com sucesso.")
+        if driver:
+            driver.quit()
+        return
+
+    # Caso SafeVideo
+    if sv_iframe:
+        print("[detectado] SafeVideo iframe:", sv_iframe)
+        # extrai id do player
+        player_url = sv_iframe
+        video_id = player_url.rstrip("/").split("/")[-1]
+        # iniciar Selenium se não iniciado
+        if not driver:
+            driver = start_selenium(profile_dir=profile, headless=headless)
+        # extrair stream
+        stream_url = extract_safevideo_stream(driver, player_url, video_id, wait_for_login=True)
+        if not stream_url:
+            print("[erro] Não foi possível extrair a URL do stream (.m3u8).")
+            print("Dicas: verifique se você está logado no site na janela do navegador ou use --profile para apontar um perfil já logado.")
+            driver.quit()
+            return
+        print("[success] Stream detectado:", stream_url)
+        print("[download] Baixando com yt-dlp para:", SAFEVIDEO_DIR)
+        download_with_ytdlp(stream_url, SAFEVIDEO_DIR)
+        print("[ok] SafeVideo baixado com sucesso.")
+        driver.quit()
+        return
+
+    print("Nenhum iframe de vídeo (YouTube ou SafeVideo) foi detectado nesta página.")
+    if driver:
+        driver.quit()
+
+if __name__ == "__main__":
+    main()

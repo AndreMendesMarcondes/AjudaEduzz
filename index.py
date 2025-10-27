@@ -38,16 +38,28 @@ START_URLS = [
 
 
 def sanitize_filename(name: str, maxlen: int = 180) -> str:
+    # 1. Troca todos os underscores por espaço
+    name = name.replace("_", " ") 
+    
+    # 2. Remove caracteres perigosos e o percentual de codificação, substituindo por espaço
+    # Mantém hífens ('-') e espaços normais para legibilidade
+    name = re.sub(r"[\\/:*?\"<>|%]", " ", name)
+    
+    # 3. Reduz múltiplos espaços para um único espaço
     name = re.sub(r"\s+", " ", name).strip()
-    name = re.sub(r"[\\/:*?\"<>|%]", "_", name)
-    name = re.sub(r"_+", "_", name)
-    name = name.rstrip('_').strip() 
+    
+    # 4. Limpa espaços e hífens do final para evitar artefatos como ' - ' ou ' ' no final
+    name = name.rstrip(" -").strip()
+    
     if len(name) > maxlen:
         name = name[:maxlen].rstrip()
+        
+    # Limpeza final
+    name = name.rstrip(" -").strip()
+    
     return name or "arquivo"
 
 
-# ATUALIZADA: Função para garantir nome de arquivo de vídeo único com contador
 def get_unique_video_filename(base_title: str, directory: str = "videos", ext: str = ".mp4") -> str:
     base_name = sanitize_filename(base_title)
     
@@ -73,8 +85,8 @@ class EduzzArticlesSpider(scrapy.Spider):
     start_urls = START_URLS
     
     file_manifest = []
-    # NOVO: Conjunto para rastrear URLs de vídeo que já foram baixadas
     downloaded_video_urls = set()
+    processed_article_urls = set() 
 
     custom_settings = {
         "DOWNLOAD_DELAY": 0.3,
@@ -97,7 +109,7 @@ class EduzzArticlesSpider(scrapy.Spider):
         try:
             with open(manifest_path, "w", encoding="utf-8") as f:
                 json.dump(self.file_manifest, f, indent=4, ensure_ascii=False) 
-            self.logger.info("Manifesto de arquivos salvo com sucesso em: %s", os.path.abspath(manifest_path))
+            self.logger.info("Manifesto de arquivos (PDFs e Vídeos de Sucesso) salvo com sucesso em: %s", os.path.abspath(manifest_path))
         except Exception as e:
             self.logger.error("Erro ao salvar o manifesto de arquivos JSON: %s", e)
 
@@ -119,6 +131,14 @@ class EduzzArticlesSpider(scrapy.Spider):
                 yield scrapy.Request(href, callback=self.parse)
 
     def parse_article(self, response: scrapy.http.Response):
+        article_url = response.url
+        
+        # DEDUPLICAÇÃO DE ARTIGO: Se esta URL já foi processada, pula
+        if article_url in self.processed_article_urls:
+            self.logger.debug("Artigo já processado: %s. Pulando registro.", article_url)
+            yield
+            return
+
         try:
             title, content_html = self._extract_title_body(response)
             if not title or not content_html:
@@ -159,42 +179,31 @@ class EduzzArticlesSpider(scrapy.Spider):
             pdf_saved, pdf_path = self._save_pdf(title, full_html) 
 
             if pdf_saved:
+                # REGISTRA PDF NO MANIFESTO
                 self.file_manifest.append({
                     "nome": sanitize_filename(title),
                     "tipo": "pdf",
                     "path": pdf_path,
-                    "url": response.url
+                    "url": article_url
                 })
-            else:
-                # PDF FALHOU: Salva HTML como fallback de PDF
-                os.makedirs("output_html", exist_ok=True)
-                filename_base = sanitize_filename(title)
-                html_fallback_path = os.path.join("output_html", f"{filename_base}.html")
-                with open(html_fallback_path, "w", encoding="utf-8") as f:
-                    f.write(full_html)
-                self.logger.info("HTML (fallback de PDF) salvo: %s", html_fallback_path)
-                
-                self.file_manifest.append({
-                    "nome": filename_base,
-                    "tipo": "html_pdf_fallback", 
-                    "path": os.path.abspath(html_fallback_path),
-                    "url": response.url
-                })
+            # else: Nao registra HTML de fallback de PDF no manifesto
 
 
             # -------- 2. Vídeos --------
             soup = BeautifulSoup(content_html, "html.parser")
             has_video, youtube_src = self._detect_video(soup)
+            
+            video_is_handled = False # Flag para saber se precisamos de fallback HTML
 
             if youtube_src:
                 video_downloaded = False
                 video_url = self._extract_youtube_url(youtube_src)
                 
-                # NOVO: VERIFICAÇÃO DE DUPLICAÇÃO DE URL
+                # VERIFICAÇÃO DE DUPLICAÇÃO DE URL
                 if video_url in self.downloaded_video_urls:
                     self.logger.info("Vídeo já baixado/processado (URL duplicada): %s. Pulando.", video_url)
-                    # Não registra nada nem tenta o fallback HTML
                     video_downloaded = True 
+                    video_is_handled = True # Já foi baixado em outro momento, entao está ok.
                 
                 else:
                     # Tentar baixar
@@ -208,13 +217,13 @@ class EduzzArticlesSpider(scrapy.Spider):
                             if d['status'] == 'finished' and 'filename' in d:
                                 final_video_path_from_hook.append(os.path.abspath(d['filename']))
                         
-                        # NOVO: Obtém o caminho final limpo e único ANTES do download
+                        # Obtém o caminho final limpo e único ANTES do download
                         final_path = get_unique_video_filename(title, directory="videos", ext=".mp4")
 
                         ydl_opts = {
                             "format": "bestvideo+bestaudio/best",
                             "merge_output_format": "mp4",
-                            "outtmpl": final_path, # Usa o nome final desejado
+                            "outtmpl": final_path, 
                             "noplaylist": True,
                             "quiet": True,
                             "progress_hooks": [hook],
@@ -223,10 +232,11 @@ class EduzzArticlesSpider(scrapy.Spider):
                         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                             ydl.download([video_url])
 
-                        if final_video_path_from_hook and os.path.exists(final_path):
+                        if os.path.exists(final_path): # Simplifica a verificação de sucesso
                             video_path = final_path
                             video_downloaded = True
-                            # NOVO: Adiciona URL ao set APENAS no sucesso
+                            video_is_handled = True
+                            # Adiciona URL ao set APENAS no sucesso
                             self.downloaded_video_urls.add(video_url) 
                             self.logger.info("✅ Vídeo YouTube baixado e nomeado com sucesso: %s", video_path)
                         else:
@@ -236,37 +246,26 @@ class EduzzArticlesSpider(scrapy.Spider):
                         self.logger.error("Erro ao baixar vídeo do YouTube para URL %s: %s", video_url, e)
                         video_downloaded = False
                 
-                # Regra: Se o vídeo baixou, registra. Se falhou, salva o HTML de fallback.
+                # Regra: Se o vídeo baixou, registra. Se falhou, salva o HTML (MAS NÃO REGISTRA NO MANIFESTO).
                 if video_downloaded and 'video_path' in locals():
+                    # REGISTRA VÍDEO NO MANIFESTO (SUCESSO)
                     self.file_manifest.append({
                         "nome": sanitize_filename(title), 
                         "tipo": "video",
                         "path": video_path,
-                        "url": response.url
+                        "url": article_url
                     })
+                # else: O vídeo falhou, salva o HTML de fallback, mas não registra no manifesto
                 elif not video_downloaded:
-                    # O vídeo falhou (ou não tentou download por ser duplicado, mas não foi baixado na primeira vez)
-                    # O `if video_url in self.downloaded_video_urls` já cuida do caso de sucesso duplicado.
-                    # Aqui, apenas tratamos a falha real (vídeo_downloaded == False)
-                    html_vid_path = self._save_html_to_output_with_videos(title, full_html)
-                    self.file_manifest.append({
-                        "nome": sanitize_filename(title),
-                        "tipo": "html_video_fallback",
-                        "path": html_vid_path,
-                        "url": response.url
-                    })
+                    self._save_html_to_output_with_failed_videos(title, full_html)
 
             else:
-                # Se tem vídeo e não é YouTube (ex.: SafeVideo), salvar HTML em ./output_with_videos/
+                # Se tem vídeo e não é YouTube (ex.: SafeVideo), salva HTML em ./output_with_failed_videos/ (MAS NÃO REGISTRA NO MANIFESTO)
                 if has_video:
-                    html_vid_path = self._save_html_to_output_with_videos(title, full_html)
-                    
-                    self.file_manifest.append({
-                        "nome": sanitize_filename(title),
-                        "tipo": "html_video_nondownloadable", 
-                        "path": html_vid_path,
-                        "url": response.url
-                    })
+                    self._save_html_to_output_with_failed_videos(title, full_html)
+            
+            # Marca o artigo como processado para evitar duplicação no JSON.
+            self.processed_article_urls.add(article_url)
             
             yield
                     
@@ -390,13 +389,13 @@ class EduzzArticlesSpider(scrapy.Spider):
         self.logger.error("Nenhum backend de PDF disponível/funcional para: %s", title)
         return False, None
 
-    def _save_html_to_output_with_videos(self, title: str, full_html: str) -> str:
-        """Salva HTML na pasta output_with_videos. Retorna o path completo."""
-        os.makedirs("output_with_videos", exist_ok=True)
-        html_vid_path = os.path.join("output_with_videos", sanitize_filename(title) + ".html")
+    def _save_html_to_output_with_failed_videos(self, title: str, full_html: str) -> str:
+        """Salva HTML na pasta output_with_failed_videos. Retorna o path completo."""
+        os.makedirs("output_with_failed_videos", exist_ok=True)
+        html_vid_path = os.path.join("output_with_failed_videos", sanitize_filename(title) + ".html")
         with open(html_vid_path, "w", encoding="utf-8") as f:
             f.write(full_html)
-        self.logger.info("HTML salvo em output_with_videos (vídeo não baixado): %s", html_vid_path)
+        self.logger.info("HTML salvo em output_with_failed_videos (vídeo não baixado): %s", html_vid_path)
         return os.path.abspath(html_vid_path)
 
 

@@ -1,27 +1,7 @@
-"""
-Eduzz Help Center scraper that:
-- Crawls starting URLs and follows any link containing '/articles/'
-- Extracts the article title and body content
-- Saves one PDF per article with the title as the filename
-- If a page has a video:
-    - YouTube: tries to download with yt-dlp into ./videos/
-    - Non-downloadable (e.g., SafeVideo) OR YouTube failed: saves HTML in ./output_with_videos/
-- Only saves HTML in ./output_html/ when PDF generation fails (fallback)
-
-Usage:
-
-pip install scrapy pdfkit weasyprint beautifulsoup4 yt-dlp
-# For high-fidelity PDFs with pdfkit you ALSO need wkhtmltopdf installed on your OS:
-#   Windows/macOS: download from https://wkhtmltopdf.org/downloads.html and install
-#   Linux (Debian/Ubuntu): sudo apt-get install -y wkhtmltopdf
-
-Run:
-    python eduzz_help_center_spider.py
-"""
-
 import os
 import re
 import time
+import json # NOVO: Importa o módulo json
 from urllib.parse import urljoin
 
 import scrapy
@@ -43,15 +23,48 @@ except Exception:
 
 try:
     from weasyprint import HTML  # type: ignore
+    from weasyprint import default_url_fetcher
     PDF_BACKENDS["weasyprint"] = HTML
 except Exception:
     pass
 
 
 START_URLS = [
-    "https://ajuda.eduzz.com/hc/pt-br/articles/10998191185179-como-configurar-categorias-na-sua-escola-alpaclass",
-    "https://ajuda.eduzz.com/hc/pt-br/articles/18570212118811-como-alterar-a-logo-da-minha-p%C3%A1gina",
     "https://ajuda.eduzz.com/hc/pt-br/articles/37876032184987-como-adicionar-legendas-no-safevideo",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4403015162139-o-que-%C3%A9-um-infoproduto-e-como-cadastrar-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402880123931-como-cadastrar-um-produto-f%C3%ADsico-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402880379163-como-cadastrar-um-evento-na-blinket",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402887066267-como-criar-e-publicar-um-curso-no-nutror",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260807626429-como-cadastrar-servi%C3%A7os-online-myeduzz",
+
+    # # 🟩 Minha conta e cadastro
+    "https://ajuda.eduzz.com/hc/pt-br/articles/39265711915803-como-solicitar-a-troca-de-titularidade-da-conta-na-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/36647007835803-como-configurar-senha-e-seguran%C3%A7a-no-eduzz-conta-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34572928067483-como-cancelar-uma-assinatura-na-store-store",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/32399436675995-como-fazer-login-sem-senha",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/27143090027419-como-solicitar-meu-kit-de-reconhecimento-do-programa-elite",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4407884646171-como-alterar-meu-nome-ou-raz%C3%A3o-social-cadastrado-na-plataforma",
+
+    # # 🟨 Pagamento
+    "https://ajuda.eduzz.com/hc/pt-br/articles/31830138141979-por-que-a-valida%C3%A7%C3%A3o-de-seguran%C3%A7a-pode-ser-solicitada-na-finaliza%C3%A7%C3%A3o-da-compra-checkout-sun",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/31262663043995-o-que-%C3%A9-e-como-funciona-o-nome-exibido-na-fatura-de-cart%C3%A3o-do-meu-cliente-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/25690547871515-o-que-fazer-quando-h%C3%A1-suspeitas-de-clonagem-de-cart%C3%A3o-de-cr%C3%A9dito",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4408955665051-como-cadastrar-e-gerenciar-minha-conta-banc%C3%A1ria-no-app-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260807398070-como-cadastrar-dados-banc%C3%A1rios-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260806910969-como-funciona-o-pagamento-por-pix",
+
+    # # 🟥 Reembolso e Cancelamento
+    "https://ajuda.eduzz.com/hc/pt-br/articles/35337063047451-como-moderar-minhas-solicita%C3%A7%C3%B5es-de-reembolso-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34503102460955-como-solicitar-o-reembolso-para-um-cliente-no-novo-servi%C3%A7o-de-solicita%C3%A7%C3%B5es-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34175176026523-quais-s%C3%A3o-as-regras-gerais-de-reembolso-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/32859697767963-como-prevenir-e-gerenciar-reembolsos-ap%C3%B3s-a-entrega-do-e-book",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4409072315035-como-posso-solicitar-o-reembolso-da-minha-compra-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/35043314385435-como-solicitar-o-reembolso-da-minha-compra-no-novo-servi%C3%A7o-de-solicita%C3%A7%C3%B5es-myeduzz",
+
+    "https://ajuda.eduzz.com/vendi-pela-eduzz",
+    "https://ajuda.eduzz.com/comprei-pela-eduzz",
+    "https://ajuda.eduzz.com/d%C3%BAvidas-frequentes",
+    "https://ajuda.eduzz.com/sou-novo-aqui"
 ]
 
 
@@ -72,6 +85,9 @@ class EduzzArticlesSpider(scrapy.Spider):
     name = "eduzz_articles"
     allowed_domains = ["ajuda.eduzz.com"]
     start_urls = START_URLS
+    
+    # NOVO: Lista para armazenar o manifesto de arquivos
+    file_manifest = []
 
     custom_settings = {
         # Be polite
@@ -89,6 +105,20 @@ class EduzzArticlesSpider(scrapy.Spider):
         # Logging
         "LOG_LEVEL": "INFO",
     }
+    
+    # NOVO: Método para salvar o JSON ao fechar o crawler
+    def closed(self, reason):
+        """Salva a lista de arquivos em um JSON ao finalizar o crawler."""
+        manifest_path = "arquivo_manifesto.json"
+        
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                # Usa ensure_ascii=False para garantir caracteres especiais (como acentuação)
+                json.dump(self.file_manifest, f, indent=4, ensure_ascii=False) 
+            self.logger.info("Manifesto de arquivos salvo com sucesso em: %s", os.path.abspath(manifest_path))
+        except Exception as e:
+            self.logger.error("Erro ao salvar o manifesto de arquivos JSON: %s", e)
+
 
     def parse(self, response: scrapy.http.Response):
         page_url = response.url
@@ -140,11 +170,11 @@ class EduzzArticlesSpider(scrapy.Spider):
           </style>
         </head>
         <body>
-           <h1>{self._escape_html(title)}</h1>
-           <div class="meta">Fonte: <a href="{response.url}">{response.url}</a> — Gerado em {time.strftime('%Y-%m-%d %H:%M:%S')}</div>
-           <article>
-             {content_html}
-           </article>
+            <h1>{self._escape_html(title)}</h1>
+            <div class="meta">Fonte: <a href="{response.url}">{response.url}</a> — Gerado em {time.strftime('%Y-%m-%d %H:%M:%S')}</div>
+            <article>
+              {content_html}
+            </article>
         </body>
         </html>
         """
@@ -154,19 +184,39 @@ class EduzzArticlesSpider(scrapy.Spider):
         has_video, youtube_src = self._detect_video(soup)
 
         # -------- PDF primeiro; HTML fallback só se PDF falhar --------
-        pdf_saved = self._save_pdf(title, full_html)
+        pdf_saved, pdf_path = self._save_pdf(title, full_html) # ATUALIZADO: Recebe o path
 
-        if not pdf_saved:
+        if pdf_saved:
+            # NOVO: Registra o PDF
+            self.file_manifest.append({
+                "nome": sanitize_filename(title),
+                "tipo": "pdf",
+                "path": pdf_path,
+                "url": response.url
+            })
+        else:
             # Salvar HTML APENAS quando PDF falhar
             os.makedirs("output_html", exist_ok=True)
-            html_fallback = os.path.join("output_html", f"{sanitize_filename(title)}.html")
-            with open(html_fallback, "w", encoding="utf-8") as f:
+            filename_base = sanitize_filename(title)
+            html_fallback_path = os.path.join("output_html", f"{filename_base}.html")
+            with open(html_fallback_path, "w", encoding="utf-8") as f:
                 f.write(full_html)
-            self.logger.info("HTML (fallback de PDF) salvo: %s", html_fallback)
+            self.logger.info("HTML (fallback de PDF) salvo: %s", html_fallback_path)
+            
+            # NOVO: Registra o HTML de fallback do PDF
+            self.file_manifest.append({
+                "nome": filename_base,
+                "tipo": "html_pdf_fallback", # Tipo diferente para diferenciar
+                "path": os.path.abspath(html_fallback_path),
+                "url": response.url
+            })
+
 
         # -------- Vídeos --------
         if youtube_src:
             # Tentar baixar YouTube e salvar em ./videos/
+            video_downloaded = False
+            video_path = None
             try:
                 os.makedirs("videos", exist_ok=True)
 
@@ -178,6 +228,13 @@ class EduzzArticlesSpider(scrapy.Spider):
                     video_url = embed_url
 
                 self.logger.info("Baixando vídeo do YouTube: %s", video_url)
+                
+                # NOVO: Hook para capturar o caminho final do vídeo
+                final_video_path = []
+                def hook(d):
+                    if d['status'] == 'finished' and 'filename' in d:
+                        # Este é o caminho final do arquivo mesclado
+                        final_video_path.append(d['filename'])
 
                 ydl_opts = {
                     "format": "bestvideo+bestaudio/best",
@@ -185,20 +242,54 @@ class EduzzArticlesSpider(scrapy.Spider):
                     "outtmpl": os.path.join("videos", f"{sanitize_filename(title)} - %(title)s.%(ext)s"),
                     "noplaylist": True,
                     "quiet": True,
+                    "progress_hooks": [hook], # Adiciona o hook
                 }
+                
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([video_url])
 
                 self.logger.info("✅ Vídeo YouTube baixado com sucesso em ./videos/")
+                video_downloaded = True
+                
+                if final_video_path:
+                    video_path = os.path.abspath(final_video_path[0])
+                    
             except Exception as e:
                 self.logger.error("Erro ao baixar vídeo do YouTube: %s", e)
                 # Se falhar, tratar como "tem vídeo e não conseguiu baixar" => jogar HTML em output_with_videos
-                self._save_html_to_output_with_videos(title, full_html)
+                html_vid_path = self._save_html_to_output_with_videos(title, full_html)
+                
+                # NOVO: Registra o HTML com vídeo (YouTube falhou)
+                self.file_manifest.append({
+                    "nome": sanitize_filename(title),
+                    "tipo": "html_video_fallback",
+                    "path": html_vid_path,
+                    "url": response.url
+                })
+            
+            # NOVO: Registra o vídeo do YouTube baixado
+            if video_downloaded and video_path:
+                # O 'nome' aqui usa o título do artigo para ser consistente, 
+                # mesmo que o nome do arquivo tenha mais detalhes.
+                self.file_manifest.append({
+                    "nome": sanitize_filename(title), 
+                    "tipo": "video",
+                    "path": video_path,
+                    "url": response.url
+                })
 
         else:
             # Se tem vídeo e não é YouTube (ex.: SafeVideo), salvar HTML em ./output_with_videos/
             if has_video:
-                self._save_html_to_output_with_videos(title, full_html)
+                html_vid_path = self._save_html_to_output_with_videos(title, full_html)
+                
+                # NOVO: Registra o HTML com vídeo (vídeo não-baixável/SafeVideo)
+                self.file_manifest.append({
+                    "nome": sanitize_filename(title),
+                    "tipo": "html_video",
+                    "path": html_vid_path,
+                    "url": response.url
+                })
 
     # --- Helpers -----------------------------------------------------------------
     @staticmethod
@@ -279,8 +370,9 @@ class EduzzArticlesSpider(scrapy.Spider):
 
         return title, content_html
 
-    def _save_pdf(self, title: str, html: str) -> bool:
-        """Tenta gerar PDF. Retorna True se conseguiu, False se não."""
+    # ATUALIZADO: Retorna (sucesso: bool, path: str | None)
+    def _save_pdf(self, title: str, html: str) -> tuple[bool, str | None]:
+        """Tenta gerar PDF. Retorna (True se conseguiu, path | False se não, None)."""
         os.makedirs("output_pdfs", exist_ok=True)
         filename = sanitize_filename(title) + ".pdf"
         path = os.path.join("output_pdfs", filename)
@@ -294,7 +386,7 @@ class EduzzArticlesSpider(scrapy.Spider):
                     config = PDF_BACKENDS["pdfkit"].configuration(wkhtmltopdf=wkhtml)
                 PDF_BACKENDS["pdfkit"].from_string(html, path, configuration=config)
                 self.logger.info("PDF salvo (pdfkit): %s", path)
-                return True
+                return True, os.path.abspath(path) # Retorna caminho absoluto
         except Exception as e:
             self.logger.warning("pdfkit falhou: %s", e)
 
@@ -303,21 +395,23 @@ class EduzzArticlesSpider(scrapy.Spider):
             if PDF_BACKENDS["weasyprint"] is not None:
                 PDF_BACKENDS["weasyprint"](string=html).write_pdf(path)
                 self.logger.info("PDF salvo (WeasyPrint): %s", path)
-                return True
+                return True, os.path.abspath(path) # Retorna caminho absoluto
         except Exception as e:
             self.logger.error("WeasyPrint falhou: %s", e)
 
         # Sem PDF
         self.logger.error("Nenhum backend de PDF disponível/funcional para: %s", title)
-        return False
+        return False, None
 
-    def _save_html_to_output_with_videos(self, title: str, full_html: str):
-        """Salva HTML na pasta output_with_videos para páginas com vídeo que NÃO conseguimos baixar."""
+    # ATUALIZADO: Retorna o path completo
+    def _save_html_to_output_with_videos(self, title: str, full_html: str) -> str:
+        """Salva HTML na pasta output_with_videos para páginas com vídeo que NÃO conseguimos baixar. Retorna o path completo."""
         os.makedirs("output_with_videos", exist_ok=True)
         html_vid_path = os.path.join("output_with_videos", sanitize_filename(title) + ".html")
         with open(html_vid_path, "w", encoding="utf-8") as f:
             f.write(full_html)
         self.logger.info("HTML salvo em output_with_videos (vídeo não baixado): %s", html_vid_path)
+        return os.path.abspath(html_vid_path) # Retorna caminho absoluto
 
 
 if __name__ == "__main__":

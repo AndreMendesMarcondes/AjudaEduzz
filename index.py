@@ -31,10 +31,49 @@ except Exception:
 
 
 START_URLS = [
-    "https://ajuda.eduzz.com/hc/pt-br/articles/10998191185179-como-configurar-categorias-na-sua-escola-alpaclass",
-    "https://ajuda.eduzz.com/hc/pt-br/articles/18570212118811-como-alterar-a-logo-da-minha-p%C3%A1gina",
     "https://ajuda.eduzz.com/hc/pt-br/articles/37876032184987-como-adicionar-legendas-no-safevideo",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4403015162139-o-que-%C3%A9-um-infoproduto-e-como-cadastrar-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402880123931-como-cadastrar-um-produto-f%C3%ADsico-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402880379163-como-cadastrar-um-evento-na-blinket",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4402887066267-como-criar-e-publicar-um-curso-no-nutror",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260807626429-como-cadastrar-servi%C3%A7os-online-myeduzz",
+
+    # # 🟩 Minha conta e cadastro
+    "https://ajuda.eduzz.com/hc/pt-br/articles/39265711915803-como-solicitar-a-troca-de-titularidade-da-conta-na-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/36647007835803-como-configurar-senha-e-seguran%C3%A7a-no-eduzz-conta-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34572928067483-como-cancelar-uma-assinatura-na-store-store",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/32399436675995-como-fazer-login-sem-senha",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/27143090027419-como-solicitar-meu-kit-de-reconhecimento-do-programa-elite",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4407884646171-como-alterar-meu-nome-ou-raz%C3%A3o-social-cadastrado-na-plataforma",
+
+    # # 🟨 Pagamento
+    "https://ajuda.eduzz.com/hc/pt-br/articles/31830138141979-por-que-a-valida%C3%A7%C3%A3o-de-seguran%C3%A7a-pode-ser-solicitada-na-finaliza%C3%A7%C3%A3o-da-compra-checkout-sun",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/31262663043995-o-que-%C3%A9-e-como-funciona-o-nome-exibido-na-fatura-de-cart%C3%A3o-do-meu-cliente-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/25690547871515-o-que-fazer-quando-h%C3%A1-suspeitas-de-clonagem-de-cart%C3%A3o-de-cr%C3%A9dito",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4408955665051-como-cadastrar-e-gerenciar-minha-conta-banc%C3%A1ria-no-app-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260807398070-como-cadastrar-dados-banc%C3%A1rios-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/1260806910969-como-funciona-o-pagamento-por-pix",
+
+    # # 🟥 Reembolso e Cancelamento
+    "https://ajuda.eduzz.com/hc/pt-br/articles/35337063047451-como-moderar-minhas-solicita%C3%A7%C3%B5es-de-reembolso-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34503102460955-como-solicitar-o-reembolso-para-um-cliente-no-novo-servi%C3%A7o-de-solicita%C3%A7%C3%B5es-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/34175176026523-quais-s%C3%A3o-as-regras-gerais-de-reembolso-eduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/32859697767963-como-prevenir-e-gerenciar-reembolsos-ap%C3%B3s-a-entrega-do-e-book",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/4409072315035-como-posso-solicitar-o-reembolso-da-minha-compra-myeduzz",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/35043314385435-como-solicitar-o-reembolso-da-minha-compra-no-novo-servi%C3%A7o-de-solicita%C3%A7%C3%B5es-myeduzz",
+
+    "https://ajuda.eduzz.com/vendi-pela-eduzz",
+    "https://ajuda.eduzz.com/comprei-pela-eduzz",
+    "https://ajuda.eduzz.com/d%C3%BAvidas-frequentes",
+    "https://ajuda.eduzz.com/sou-novo-aqui"
 ]
+
+#URLS DE TESTE
+# START_URLS = [
+#     "https://ajuda.eduzz.com/hc/pt-br/articles/10998191185179-como-configurar-categorias-na-sua-escola-alpaclass",
+#     "https://ajuda.eduzz.com/hc/pt-br/articles/18570212118811-como-alterar-a-logo-da-minha-p%C3%A1gina",
+#     "https://ajuda.eduzz.com/hc/pt-br/articles/37876032184987-como-adicionar-legendas-no-safevideo"
+# ]
 
 
 def sanitize_filename(name: str, maxlen: int = 180) -> str:

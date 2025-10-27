@@ -1,18 +1,27 @@
 """
 Eduzz Help Center scraper that:
 - Crawls starting URLs and follows any link containing '/articles/'
-- Extracts article title + content, generates PDFs and HTML copies
-- Detects video content (YouTube only) and downloads the video
-- Generates a JSON index list with each stored file (PDF + MP4)
+- Extracts the article title and body content
+- Saves one PDF per article with the title as the filename
+- If a page has a video:
+    - YouTube: tries to download with yt-dlp into ./videos/
+    - Non-downloadable (e.g., SafeVideo) OR YouTube failed: saves HTML in ./output_with_videos/
+- Only saves HTML in ./output_html/ when PDF generation fails (fallback)
 
-JSON structure saved to: output_index.json
-[ { "name": ..., "url": ..., "path": ..., "type": "pdf|mp4" }, ... ]
+Usage:
+
+pip install scrapy pdfkit weasyprint beautifulsoup4 yt-dlp
+# For high-fidelity PDFs with pdfkit you ALSO need wkhtmltopdf installed on your OS:
+#   Windows/macOS: download from https://wkhtmltopdf.org/downloads.html and install
+#   Linux (Debian/Ubuntu): sudo apt-get install -y wkhtmltopdf
+
+Run:
+    python eduzz_help_center_spider.py
 """
 
 import os
 import re
 import time
-import json
 from urllib.parse import urljoin
 
 import scrapy
@@ -20,13 +29,11 @@ from scrapy.crawler import CrawlerProcess
 from bs4 import BeautifulSoup
 import yt_dlp  # for YouTube downloads
 
-
-# Data collector for JSON
-ITEM_INDEX = []
-
-
 # Optional PDF backends
-PDF_BACKENDS = {"pdfkit": None, "weasyprint": None}
+PDF_BACKENDS = {
+    "pdfkit": None,
+    "weasyprint": None,
+}
 
 try:
     import pdfkit  # type: ignore
@@ -41,20 +48,24 @@ except Exception:
     pass
 
 
-
 START_URLS = [
+    "https://ajuda.eduzz.com/hc/pt-br/articles/10998191185179-como-configurar-categorias-na-sua-escola-alpaclass",
+    "https://ajuda.eduzz.com/hc/pt-br/articles/18570212118811-como-alterar-a-logo-da-minha-p%C3%A1gina",
     "https://ajuda.eduzz.com/hc/pt-br/articles/37876032184987-como-adicionar-legendas-no-safevideo",
-    "https://ajuda.eduzz.com/hc/pt-br/articles/4403015162139-o-que-%C3%A9-um-infoproduto-e-como-cadastrar-myeduzz",
 ]
-
 
 
 def sanitize_filename(name: str, maxlen: int = 180) -> str:
     name = re.sub(r"\s+", " ", name).strip()
+    # Remove filesystem-dangerous characters
     name = re.sub(r"[\\/:*?\"<>|]", "_", name)
+    # Collapse underscores
     name = re.sub(r"_+", "_", name)
-    return name[:maxlen].rstrip() or "arquivo"
-
+    # Limit length
+    if len(name) > maxlen:
+        name = name[:maxlen].rstrip()
+    # Ensure not empty
+    return name or "arquivo"
 
 
 class EduzzArticlesSpider(scrapy.Spider):
@@ -63,200 +74,253 @@ class EduzzArticlesSpider(scrapy.Spider):
     start_urls = START_URLS
 
     custom_settings = {
+        # Be polite
         "DOWNLOAD_DELAY": 0.3,
         "AUTOTHROTTLE_ENABLED": True,
-        "USER_AGENT": "Mozilla/5.0",
-        "LOG_LEVEL": "INFO",
+        "AUTOTHROTTLE_START_DELAY": 0.5,
+        "AUTOTHROTTLE_MAX_DELAY": 4.0,
+        "AUTOTHROTTLE_TARGET_CONCURRENCY": 2.0,
+        # Avoid getting blocked by setting a common UA
+        "USER_AGENT": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        # Disable Telnet
+        "TELNETCONSOLE_ENABLED": False,
+        # Retry on transient errors
         "RETRY_TIMES": 3,
+        # Logging
+        "LOG_LEVEL": "INFO",
     }
 
     def parse(self, response: scrapy.http.Response):
         page_url = response.url
 
+        # 1) If this is an article, parse it
         if "/articles/" in page_url:
+            # Mantive seu fluxo original
             yield from self.parse_article(response)
 
+        # 2) Discover links
         for href in response.css('a::attr(href)').getall():
+            if not href:
+                continue
             href = urljoin(response.url, href)
-            if href.startswith("https://ajuda.eduzz.com") and ("/articles/" in href or "/hc/" in href):
+            if not href.startswith("https://ajuda.eduzz.com"):
+                continue
+
+            # Follow links that look like articles or category/section indexes
+            if "/articles/" in href or "/hc/" in href or href in START_URLS or href.endswith('/'):
                 yield scrapy.Request(href, callback=self.parse)
 
     def parse_article(self, response: scrapy.http.Response):
         title, content_html = self._extract_title_body(response)
-        if not title or not content_html:
+        if not title:
+            self.logger.warning("No title found for %s", response.url)
             return
 
+        if not content_html:
+            self.logger.warning("No content found for %s", response.url)
+            return
+
+        # Wrap minimal HTML for PDF rendering
         full_html = f"""
         <!doctype html>
         <html lang="pt-BR">
-        <head><meta charset="utf-8"></head>
-        <body><h1>{self._escape_html(title)}</h1>{content_html}</body>
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1" />
+          <style>
+            body {{ font-family: Arial, Helvetica, sans-serif; line-height: 1.5; font-size: 14px; color: #111; }}
+            h1 {{ font-size: 22px; margin: 0 0 16px; }}
+            h2, h3, h4 {{ margin: 18px 0 8px; }}
+            p {{ margin: 10px 0; }}
+            img {{ max-width: 100%; height: auto; }}
+            pre, code {{ background: #f5f5f5; padding: 8px; border-radius: 4px; display: block; white-space: pre-wrap; }}
+            table {{ border-collapse: collapse; width: 100%; margin: 10px 0; }}
+            th, td {{ border: 1px solid #ddd; padding: 6px; }}
+            .meta {{ font-size: 12px; color: #666; margin-bottom: 12px; }}
+          </style>
+        </head>
+        <body>
+           <h1>{self._escape_html(title)}</h1>
+           <div class="meta">Fonte: <a href="{response.url}">{response.url}</a> — Gerado em {time.strftime('%Y-%m-%d %H:%M:%S')}</div>
+           <article>
+             {content_html}
+           </article>
+        </body>
         </html>
         """
 
+        # -------- Detectar vídeos --------
         soup = BeautifulSoup(content_html, "html.parser")
         has_video, youtube_src = self._detect_video(soup)
 
-        fname = sanitize_filename(title)
+        # -------- PDF primeiro; HTML fallback só se PDF falhar --------
+        pdf_saved = self._save_pdf(title, full_html)
 
-        # HTML copies
-        if has_video:
-            os.makedirs("output_with_videos", exist_ok=True)
-            html_path = os.path.join("output_with_videos", f"{fname}.html")
-        else:
+        if not pdf_saved:
+            # Salvar HTML APENAS quando PDF falhar
             os.makedirs("output_html", exist_ok=True)
-            html_path = os.path.join("output_html", f"{fname}.html")
+            html_fallback = os.path.join("output_html", f"{sanitize_filename(title)}.html")
+            with open(html_fallback, "w", encoding="utf-8") as f:
+                f.write(full_html)
+            self.logger.info("HTML (fallback de PDF) salvo: %s", html_fallback)
 
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(full_html)
-
-        if has_video:
-            self.logger.info(f"HTML com vídeo salvo: {html_path}")
-        else:
-            self.logger.info(f"HTML salvo: {html_path}")
-
-        # YouTube download if detected
-        # -------- Tratamento de vídeos --------
+        # -------- Vídeos --------
         if youtube_src:
+            # Tentar baixar YouTube e salvar em ./videos/
             try:
-                video_url = self._normalize_youtube_url(youtube_src)
-                self.logger.info(f"🎯 Tentando baixar YouTube: {video_url}")
+                os.makedirs("videos", exist_ok=True)
 
-                os.makedirs("videos_downloaded", exist_ok=True)
-                outtmpl = os.path.join("videos_downloaded", f"{fname} - %(title)s.%(ext)s")
+                embed_url = youtube_src
+                if "embed/" in embed_url:
+                    video_id = embed_url.split("embed/")[1].split("?")[0]
+                    video_url = f"https://youtu.be/{video_id}"
+                else:
+                    video_url = embed_url
+
+                self.logger.info("Baixando vídeo do YouTube: %s", video_url)
 
                 ydl_opts = {
                     "format": "bestvideo+bestaudio/best",
                     "merge_output_format": "mp4",
-                    "outtmpl": outtmpl,
+                    "outtmpl": os.path.join("videos", f"{sanitize_filename(title)} - %(title)s.%(ext)s"),
                     "noplaylist": True,
                     "quiet": True,
                 }
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([video_url])
 
-                # Detectar arquivo baixado
-                saved = next(
-                    (p for p in os.listdir("videos_downloaded") if p.startswith(fname) and p.endswith(".mp4")),
-                    None,
-                )
-                if saved:
-                    fullp = os.path.abspath(os.path.join("videos_downloaded", saved))
-                    ITEM_INDEX.append({
-                        "name": saved,
-                        "url": response.url,
-                        "path": fullp,
-                        "type": "mp4",
-                        "downloaded": True,
-                    })
-                    self.logger.info(f"✅ Vídeo YouTube baixado: {saved}")
-                else:
-                    raise Exception("yt-dlp não retornou arquivo")
-
+                self.logger.info("✅ Vídeo YouTube baixado com sucesso em ./videos/")
             except Exception as e:
-                self.logger.error(f"Erro no vídeo YouTube: {e}")
-                # Se falhar no download → entra como "não baixado"
-                os.makedirs("videos_not_downloaded", exist_ok=True)
-                fail_name = fname + "_youtube_failed.mp4"
-                fail_path = os.path.abspath(os.path.join("videos_not_downloaded", fail_name))
-                ITEM_INDEX.append({
-                    "name": fail_name,
-                    "url": response.url,
-                    "path": fail_path,
-                    "type": "mp4",
-                    "downloaded": False,
-                })
+                self.logger.error("Erro ao baixar vídeo do YouTube: %s", e)
+                # Se falhar, tratar como "tem vídeo e não conseguiu baixar" => jogar HTML em output_with_videos
+                self._save_html_to_output_with_videos(title, full_html)
+
         else:
-            # Quando tem vídeo mas não é YouTube → SafeVideo
+            # Se tem vídeo e não é YouTube (ex.: SafeVideo), salvar HTML em ./output_with_videos/
             if has_video:
-                os.makedirs("videos_not_downloaded", exist_ok=True)
-                fail_name = fname + "_safevideo.m3u8"
-                fail_path = os.path.abspath(os.path.join("videos_not_downloaded", fail_name))
-                ITEM_INDEX.append({
-                    "name": fail_name,
-                    "url": response.url,
-                    "path": fail_path,
-                    "type": "mp4",
-                    "downloaded": False,
-                })
-                self.logger.info(f"⚠️ SafeVideo detectado, não baixado: {fail_name}")
+                self._save_html_to_output_with_videos(title, full_html)
 
-
-        # Save PDF
-        pdf_path = self._save_pdf(title, full_html)
-        if pdf_path:
-            ITEM_INDEX.append({
-                "name": os.path.basename(pdf_path),
-                "url": response.url,
-                "path": os.path.abspath(pdf_path),
-                "type": "pdf",
-            })
-            self.logger.info(f"📄 PDF catalogado: {pdf_path}")
-
+    # --- Helpers -----------------------------------------------------------------
     @staticmethod
-    def _escape_html(t: str) -> str:
-        return (t.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace('"', "&quot;"))
+    def _escape_html(text: str) -> str:
+        return (
+            text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
+            .replace("'", "&#39;")
+        )
 
     @staticmethod
     def _detect_video(soup: BeautifulSoup):
-        youtube = None
+        """Retorna (has_video: bool, youtube_src: Optional[str])"""
+        youtube_src = None
         has_video = False
+
+        # iframes
         for iframe in soup.find_all("iframe"):
-            src = iframe.get("src", "")
+            src = (iframe.get("src") or "").strip()
+            if not src:
+                continue
             if "youtube" in src or "youtu.be" in src:
-                return True, src
-            if "video" in src or "player" in src:
+                youtube_src = src
                 has_video = True
+                break
+            # qualquer outro iframe também conta como vídeo embutido
+            has_video = has_video or ("video" in src or "player" in src)
+
+        # tags <video> nativas
         if soup.find("video"):
             has_video = True
-        return has_video, youtube
 
-    @staticmethod
-    def _normalize_youtube_url(src: str) -> str:
-        if "embed/" in src:
-            vid = src.split("embed/")[1].split("?")[0]
-            return f"https://youtu.be/{vid}"
-        return src
+        return has_video, youtube_src
 
-    def _extract_title_body(self, response):
-        title = response.css("h1.article-title::text").get()
+    def _extract_title_body(self, response: scrapy.http.Response):
+        title = (
+            response.css("h1.article-title::text").get()
+            or response.css("article h1::text").get()
+            or response.css("h1::text").get()
+        )
+
+        body_html = (
+            response.css("div.article-body").get()
+            or response.css("div.hs-kb-content").get()
+            or response.css("article").get()
+        )
+
+        if not body_html:
+            candidates = response.css("div, section").getall()
+            body_html = max(candidates, key=len) if candidates else None
+
+        content_html = None
+        if body_html:
+            soup = BeautifulSoup(body_html, "html.parser")
+
+            # Remove elementos que não queremos
+            remove_selectors = [
+                "script", "style", "nav", "header", "footer", "svg",
+                ".hs-kb-breadcrumb-container",
+                "aside.hs-kb-sidebar"
+            ]
+
+            for selector in remove_selectors:
+                for tag in soup.select(selector):
+                    tag.decompose()
+
+            # Remove <h1> duplicado do conteúdo interno
+            h1_inside = soup.find("h1")
+            if h1_inside:
+                h1_inside.decompose()
+
+            content_html = str(soup)
+
         if title:
             title = title.strip()
-        body = response.css("div.article-body").get()
-        return title, body
 
-    def _save_pdf(self, title, html):
+        return title, content_html
+
+    def _save_pdf(self, title: str, html: str) -> bool:
+        """Tenta gerar PDF. Retorna True se conseguiu, False se não."""
         os.makedirs("output_pdfs", exist_ok=True)
-        fname = sanitize_filename(title) + ".pdf"
-        path = os.path.join("output_pdfs", fname)
-        try:
-            if PDF_BACKENDS["pdfkit"]:
-                PDF_BACKENDS["pdfkit"].from_string(html, path)
-            else:
-                raise Exception("pdfkit not working")
-            return path
-        except:
-            try:
-                PDF_BACKENDS["weasyprint"](string=html).write_pdf(path)
-                return path
-            except:
-                fail = os.path.join("output_pdfs", fname.replace(".pdf", ".html"))
-                with open(fail, "w", encoding="utf-8") as f:
-                    f.write(html)
-                return fail
+        filename = sanitize_filename(title) + ".pdf"
+        path = os.path.join("output_pdfs", filename)
 
+        # Tenta pdfkit
+        try:
+            if PDF_BACKENDS["pdfkit"] is not None:
+                config = None
+                wkhtml = os.environ.get("WKHTMLTOPDF")
+                if wkhtml:
+                    config = PDF_BACKENDS["pdfkit"].configuration(wkhtmltopdf=wkhtml)
+                PDF_BACKENDS["pdfkit"].from_string(html, path, configuration=config)
+                self.logger.info("PDF salvo (pdfkit): %s", path)
+                return True
+        except Exception as e:
+            self.logger.warning("pdfkit falhou: %s", e)
+
+        # Tenta WeasyPrint
+        try:
+            if PDF_BACKENDS["weasyprint"] is not None:
+                PDF_BACKENDS["weasyprint"](string=html).write_pdf(path)
+                self.logger.info("PDF salvo (WeasyPrint): %s", path)
+                return True
+        except Exception as e:
+            self.logger.error("WeasyPrint falhou: %s", e)
+
+        # Sem PDF
+        self.logger.error("Nenhum backend de PDF disponível/funcional para: %s", title)
+        return False
+
+    def _save_html_to_output_with_videos(self, title: str, full_html: str):
+        """Salva HTML na pasta output_with_videos para páginas com vídeo que NÃO conseguimos baixar."""
+        os.makedirs("output_with_videos", exist_ok=True)
+        html_vid_path = os.path.join("output_with_videos", sanitize_filename(title) + ".html")
+        with open(html_vid_path, "w", encoding="utf-8") as f:
+            f.write(full_html)
+        self.logger.info("HTML salvo em output_with_videos (vídeo não baixado): %s", html_vid_path)
 
 
 if __name__ == "__main__":
     process = CrawlerProcess()
     process.crawl(EduzzArticlesSpider)
     process.start()
-
-    # Save final JSON
-    with open("output_index.json", "w", encoding="utf-8") as f:
-        json.dump(ITEM_INDEX, f, ensure_ascii=False, indent=2)
-
-    print("\n🎉 FINISHED! Index JSON gerado em: output_index.json")
